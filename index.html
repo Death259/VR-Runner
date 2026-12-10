@@ -353,7 +353,8 @@ const ASSETS = {
   mud: { diff: 'textures/mud_forest_diff_2k.jpg', nra: 'textures/mud_forest_nra_1k.webp', tile: 2.6 },
   boulder: { diff: 'textures/rock_boulder_dry_diff_1k.jpg', nra: 'textures/rock_boulder_dry_nra_1k.webp', tile: 1.3 },
   // Poly Haven grass_bermuda_01 card atlas, cut out onto a transparent background
-  grassCards: { diff: 'textures/grass_bermuda_01_diff_2k.webp' }
+  grassCards: { diff: 'textures/grass_bermuda_01_diff_2k.webp' },
+  bridge: { diff: 'textures/worn_planks_diff_2k.jpg', nra: 'textures/worn_planks_nra_1k.webp', tile: 4.2 }
 };
 // clumps on the grass atlas, in pixels of the 2048 sheet: [x0, y0, x1, y1, rootX, weight]
 const GRASS_CLUMPS = [
@@ -740,12 +741,12 @@ function addSway(mat, amount, startH) {
   mat.customProgramCacheKey = () => 'sway' + amount + '_' + startH;
   return mat;
 }
-function colorGeo(geo, hex) {
+function colorGeo(geo, hex, keepUv = false) {
   geo = geo.index ? geo.toNonIndexed() : geo;
   const c = new THREE.Color(hex), n = geo.attributes.position.count, arr = new Float32Array(n * 3);
   for (let i = 0; i < n; i++) { arr[i * 3] = c.r; arr[i * 3 + 1] = c.g; arr[i * 3 + 2] = c.b; }
   geo.setAttribute('color', new THREE.BufferAttribute(arr, 3));
-  if (geo.attributes.uv) geo.deleteAttribute('uv');
+  if (geo.attributes.uv && !keepUv) geo.deleteAttribute('uv');
   return geo;
 }
 function makeInstanced(geo, mat, list) {
@@ -886,16 +887,38 @@ StylePacks.lowpoly = {
     }
 
     /* ---- bridge ---- */
+    let bridgeFlat = null, bridgePhoto = null;
     {
-      const parts = [], wood = '#8a6a48', woodDark = '#6b5136', hl = map.bridge.halfLen;
-      for (let z = -hl; z <= hl; z += 0.45) { const g = new THREE.BoxGeometry(2.6, 0.08, 0.38); g.translate(0, 0.0, z); parts.push(colorGeo(g, rng() < 0.5 ? wood : '#7d5f40')); }
-      for (const x of [-1.1, 1.1]) { const g = new THREE.BoxGeometry(0.2, 0.25, hl * 2 + 1); g.translate(x, -0.17, 0); parts.push(colorGeo(g, woodDark)); }
-      for (let z = -hl; z <= hl + 0.01; z += hl / 4) for (const x of [-1.35, 1.35]) { const g = new THREE.BoxGeometry(0.12, 1.1, 0.12); g.translate(x, 0.55, z); parts.push(colorGeo(g, woodDark)); }
-      for (const x of [-1.35, 1.35]) for (const y of [1.1, 0.62]) { const g = new THREE.BoxGeometry(0.08, 0.08, hl * 2); g.translate(x, y, 0); parts.push(colorGeo(g, wood)); }
-      for (const z of [-hl * 0.45, hl * 0.45]) for (const x of [-1.1, 1.1]) { const g = new THREE.BoxGeometry(0.2, 2.6, 0.2); g.translate(x, -1.4, z); parts.push(colorGeo(g, woodDark)); }
-      const m = new THREE.Mesh(mergeGeometries(parts), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 }));
+      const parts = [], wood = '#8a6a48', woodDark = '#6b5136', hl = map.bridge.halfLen, P = assets.bridge;
+      // photo version: every box gets UVs with the grain along its longest side, scaled like the real planks
+      // (the texture is ~4.2 m of planks wide); deck boards each take one whole plank from the photo
+      const PLANKS = [0, 236, 460, 690, 886, 1063, 1240, 1411, 1529, 1717, 1868, 2048].map((x) => x / 2048), TILE = P ? P.tile : 4.2;
+      // its own random stream, so texturing the bridge doesn't shift where the trees grow
+      let bseed = 9157; const brng = () => ((bseed = (bseed * 16807) % 2147483647) - 1) / 2147483646;
+      const photoParts = [];
+      const box = (sx, sy, sz, x, y, z, hex, tint, plank) => {
+        const g = new THREE.BoxGeometry(sx, sy, sz); parts.push(colorGeo(g.clone().translate(x, y, z), hex));
+        if (!P) return;
+        const size = [sx, sy, sz], L = size.indexOf(Math.max(...size)), pos = g.attributes.position, nrm = g.attributes.normal, uv = g.attributes.uv;
+        const u0 = brng(), v0 = brng(), pk = plank ? Math.floor(brng() * (PLANKS.length - 1)) : 0;
+        for (let i = 0; i < pos.count; i++) {
+          const p3 = [pos.getX(i), pos.getY(i), pos.getZ(i)], n3 = [Math.abs(nrm.getX(i)), Math.abs(nrm.getY(i)), Math.abs(nrm.getZ(i))], a = n3.indexOf(Math.max(...n3));
+          const along = a === L ? [0, 1, 2].find((k) => k !== a) : L, across = [0, 1, 2].find((k) => k !== a && k !== along);
+          let u = p3[across] / TILE + u0;
+          if (plank && a !== L) { const pa = PLANKS[pk], pb = PLANKS[pk + 1], w = (pb - pa) * 0.86; u = (pa + pb) / 2 + (p3[across] / size[across]) * w; }
+          uv.setXY(i, u, p3[along] / TILE + v0);
+        }
+        g.translate(x, y, z); photoParts.push(colorGeo(g, new THREE.Color(tint, tint, tint), true));
+      };
+      for (let z = -hl; z <= hl; z += 0.45) { const dark = rng() < 0.5; box(2.6, 0.08, 0.38, 0, 0, z, dark ? wood : '#7d5f40', 0.82 + brng() * 0.22, true); }
+      for (const x of [-1.1, 1.1]) box(0.2, 0.25, hl * 2 + 1, x, -0.17, 0, woodDark, 0.62);
+      for (let z = -hl; z <= hl + 0.01; z += hl / 4) for (const x of [-1.35, 1.35]) box(0.12, 1.1, 0.12, x, 0.55, z, woodDark, 0.7);
+      for (const x of [-1.35, 1.35]) for (const y of [1.1, 0.62]) box(0.08, 0.08, hl * 2, x, y, 0, wood, 0.85);
+      for (const z of [-hl * 0.45, hl * 0.45]) for (const x of [-1.1, 1.1]) box(0.2, 2.6, 0.2, x, -1.4, z, woodDark, 0.6);
+      const m = new THREE.Mesh(mergeGeometries(parts), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 })); bridgeFlat = m;
+      if (P) bridgePhoto = new THREE.Mesh(mergeGeometries(photoParts), nraSurface(new THREE.MeshStandardMaterial({ map: P.diff, normalMap: P.nra, vertexColors: true, roughness: 1, metalness: 0 }), { key: 'bridge' }));
       const t = new THREE.Vector3(); tr.tangentAt(world.bridgeS, t);
-      m.position.copy(world.bridgePos); m.rotation.y = Math.atan2(t.x, t.z); group.add(m);
+      for (const mm of [m, bridgePhoto]) if (mm) { mm.position.copy(world.bridgePos); mm.rotation.y = Math.atan2(t.x, t.z); group.add(mm); }
     }
 
     /* ---- vegetation placeholders (instanced, swaying) ---- */
@@ -1033,14 +1056,14 @@ StylePacks.lowpoly = {
       byV.forEach((list, i) => { const mm = makeInstanced(geos[i], bm, list); if (mm) { group.add(mm); boulderMeshes.push(mm); } });
     }
     const stats = Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, v.length])); stats.grassCards = cards.length; stats.boulders = boulderMeshes.reduce((n, m) => n + m.count, 0); stats.jacarandas = trees ? lists.broad.length : 0; stats.firs = firs ? lists.conifer.length : 0;
-    const applyLook = (photo) => { terrain.material = photo && photoMat ? photoMat : flatMat; ribbon.visible = !(photo && photoMat && assets.trail); if (cardMesh) cardMesh.visible = photo; if (meshes.grass) meshes.grass.visible = !(photo && cardMesh); boulderMeshes.forEach(m => { m.visible = photo; }); if (meshes.rock) meshes.rock.visible = !(photo && boulderMeshes.length); if (trees) { trees.meshes.forEach(m => { m.visible = photo; }); if (meshes.broad) meshes.broad.visible = !photo; } if (firs) { firs.meshes.forEach(m => { m.visible = photo; }); if (meshes.conifer) meshes.conifer.visible = !photo; } };
+    const applyLook = (photo) => { terrain.material = photo && photoMat ? photoMat : flatMat; ribbon.visible = !(photo && photoMat && assets.trail); if (cardMesh) cardMesh.visible = photo; if (meshes.grass) meshes.grass.visible = !(photo && cardMesh); boulderMeshes.forEach(m => { m.visible = photo; }); if (meshes.rock) meshes.rock.visible = !(photo && boulderMeshes.length); if (trees) { trees.meshes.forEach(m => { m.visible = photo; }); if (meshes.broad) meshes.broad.visible = !photo; } if (firs) { firs.meshes.forEach(m => { m.visible = photo; }); if (meshes.conifer) meshes.conifer.visible = !photo; } if (bridgePhoto) { bridgePhoto.visible = photo; bridgeFlat.visible = !photo; } };
     applyLook(true);
 
     return {
       group, stats, _trees: trees, _firs: firs, _firList: firs ? lists.conifer : null,
       _photo: true,
       get textured() { return this._photo; },
-      hasPhoto: !!(photoMat || cardMesh || boulderMeshes.length || trees || firs),
+      hasPhoto: !!(photoMat || cardMesh || boulderMeshes.length || trees || firs || bridgePhoto),
       setTextured(on) { this._photo = on; applyLook(on); },
       update(dt, t, cam) { waterNormals.offset.x = t * 0.004; waterNormals.offset.y = t * 0.0025; if (cam && this._photo) { if (trees) trees.update(cam, dt); if (firs) firs.update(cam, dt); } }
     };
