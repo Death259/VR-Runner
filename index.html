@@ -382,6 +382,18 @@ const FIR_ASSETS = {
   variants: ['a', 'b', 'c'], weights: [0.42, 0.36, 0.22],
   sheet: { cols: 8, rows: 3, views: 8, R0: 3.7, y0: -0.3, H: 19.66 }
 };
+// Small flowering plants (Poly Haven): each variant cut to a few hundred triangles, drawn only near the runner.
+// scale is a little larger than life so they read from head height; biomes say where each grows.
+const PLANT_ASSETS = {
+  model: 'models/plants.gltf.json', drawDist: 30,
+  species: {
+    dandelion: { variants: 3, weights: [0.7, 0.15, 0.15], scale: [2.0, 2.6], biomes: { meadow: 0.22, shore: 0.3 } },
+    empodium: { variants: 5, scale: [1.6, 2.1], biomes: { meadow: 0.22, shore: 0.3, forest: 0.12 } },
+    ursinia: { variants: 4, scale: [1.9, 2.5], biomes: { meadow: 0.34, shore: 0.12 } },
+    periwinkle: { variants: 4, scale: [1.4, 1.8], biomes: { meadow: 0.22, shore: 0.28, forest: 0.3 } },
+    sorrel: { variants: 3, scale: [2.6, 3.4], biomes: { forest: 0.58 } }
+  }
+};
 // Mip levels that keep the same share of opaque pixels as the full-size image, so cut-out
 // leaves and grass don't thin away with distance.
 function coverageMips(tex, cutoff = 0.5) {
@@ -452,6 +464,20 @@ async function loadFirs(renderer) {
   });
   return { key: 'fir', impAlbedo, impNormal, sheet: A.sheet, weights: A.weights, near, nearCount: 6, nearR: 22 };
 }
+async function loadPlants(renderer) {
+  const tex = treeTexLoader(renderer), A = PLANT_ASSETS, names = Object.keys(A.species);
+  const [geo, ...t] = await Promise.all([loadEmbeddedGltf(A.model), ...names.flatMap((k) => [tex(`textures/plant_${k}_diff_1k.jpg`, true), tex(`textures/plant_${k}_nra_512.webp`, false)])]);
+  if (!geo) return null;
+  const species = {};
+  names.forEach((k, i) => {
+    const diff = t[i * 2], nra = t[i * 2 + 1], geos = [];
+    for (let v = 0; v < A.species[k].variants; v++) if (geo[`${k}_${v}`]) geos.push(geo[`${k}_${v}`]);
+    if (!diff || !nra || !geos.length) return;
+    const m = nraSurface(new THREE.MeshStandardMaterial({ map: diff, normalMap: nra, roughness: 1, metalness: 0, side: THREE.DoubleSide }), { key: 'plant_' + k });
+    species[k] = { ...A.species[k], mat: m, geos };
+  });
+  return Object.keys(species).length ? { species, drawDist: A.drawDist } : null;
+}
 async function loadAssets(renderer, onProgress) {
   const loader = new THREE.TextureLoader(), out = {}, aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   const load = (url, srgb) => new Promise((res) => loader.load(url, (t) => { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = aniso; t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; res(t); }, undefined, () => res(null)));
@@ -462,7 +488,7 @@ async function loadAssets(renderer, onProgress) {
   }
   if (out.grassCards) coverageMips(out.grassCards.diff, 0.5);
   if (onProgress) onProgress('trees');
-  [out.tree, out.firs] = await Promise.all([loadTree(renderer), loadFirs(renderer)]);
+  [out.tree, out.firs, out.plants] = await Promise.all([loadTree(renderer), loadFirs(renderer), loadPlants(renderer)]);
   return out;
 }
 // Ground material: six photo layers (grass, forest dirt, rocky grass, bare rock, trail, mud) blended by
@@ -652,6 +678,53 @@ function buildTrees(T, list, group) {
         for (const m of nearSets[v]) { m.setMatrixAt(k, dummy.matrix); m.setColorAt(k, col); m.geometry.getAttribute('aFade').array[k] = f; }
       }
       nearSets.forEach((set, v) => { for (const m of set) { m.count = counts[v]; m.instanceMatrix.needsUpdate = true; if (m.instanceColor) m.instanceColor.needsUpdate = true; m.geometry.getAttribute('aFade').needsUpdate = true; } });
+    }
+  };
+}
+// Small plants: one instanced mesh per variant, refilled with only the plants within drawDist whenever the
+// runner has moved a couple of metres. They sway a little and shrink away at the edge of the range.
+function buildPlants(P, list, group) {
+  const R = P.drawDist, CELL = 10, grid = new Map(), key = (cx, cz) => cx * 4096 + cz;
+  list.forEach((it, i) => { const k = key(Math.floor(it.x / CELL), Math.floor(it.z / CELL)); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(i); });
+  const sets = {}, meshes = [];
+  for (const [sp, S] of Object.entries(P.species)) {
+    if (!S.mat.userData.plantSway) {
+      S.mat.userData.plantSway = true; const prev = S.mat.onBeforeCompile, pk = S.mat.customProgramCacheKey;
+      S.mat.onBeforeCompile = (sh, r) => {
+        prev(sh, r); sh.uniforms.uTime = swayUniforms.uTime;
+        sh.fragmentShader = sh.fragmentShader.replace('float roughnessFactor = roughness * nraT.b;', 'float roughnessFactor = max( roughness * nraT.b, 0.75 );')
+          .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n  reflectedLight.indirectSpecular *= 0.2; reflectedLight.directSpecular *= 0.4;')
+          // some leaves are modelled with normals pointing into the ground: always face the viewer, lean toward the sky
+          .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\n  normal = normalize( vNormal ); if ( dot( normal, vViewPosition ) < 0.0 ) normal = -normal;\n  normal = normalize( mix( normal, ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz, 0.35 ) );');
+        sh.vertexShader = 'uniform float uTime;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+  vec3 ipP = vec3( instanceMatrix[3] );
+  transformed.x += sin( uTime * 2.1 + ipP.x * 0.7 + ipP.z * 0.3 ) * position.y * 0.12;
+  transformed.z += cos( uTime * 1.7 + ipP.z * 0.6 ) * position.y * 0.08;
+  transformed *= 1.0 - smoothstep( ${(R * 0.72).toFixed(1)}, ${R.toFixed(1)}, distance( cameraPosition.xz, ipP.xz ) );`);
+      };
+      S.mat.customProgramCacheKey = () => pk.call(S.mat) + '_plant';
+    }
+    sets[sp] = S.geos.map((g) => {
+      const cap = Math.max(1, list.filter((it) => it.sp === sp).length);
+      const m = new THREE.InstancedMesh(g, S.mat, cap); m.count = 0; m.frustumCulled = false; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); group.add(m); meshes.push(m); return m;
+    });
+  }
+  const dummy = new THREE.Object3D(); let lx = 1e9, lz = 1e9;
+  return {
+    meshes,
+    update(cam) {
+      if ((cam.x - lx) ** 2 + (cam.z - lz) ** 2 < 4) return; lx = cam.x; lz = cam.z;
+      for (const sp in sets) for (const m of sets[sp]) m.count = 0;
+      const c0x = Math.floor((cam.x - R) / CELL), c1x = Math.floor((cam.x + R) / CELL), c0z = Math.floor((cam.z - R) / CELL), c1z = Math.floor((cam.z + R) / CELL), R2 = (R + 2) ** 2;
+      for (let cx = c0x; cx <= c1x; cx++) for (let cz = c0z; cz <= c1z; cz++) {
+        const ids = grid.get(key(cx, cz)); if (!ids) continue;
+        for (const i of ids) {
+          const it = list[i]; if ((it.x - cam.x) ** 2 + (it.z - cam.z) ** 2 > R2) continue;
+          const set = sets[it.sp]; if (!set) continue; const m = set[it.v % set.length];
+          dummy.position.set(it.x, it.y, it.z); dummy.rotation.set(it.tx, it.rot, it.tz); dummy.scale.setScalar(it.s); dummy.updateMatrix(); m.setMatrixAt(m.count++, dummy.matrix);
+        }
+      }
+      for (const sp in sets) for (const m of sets[sp]) m.instanceMatrix.needsUpdate = true;
     }
   };
 }
@@ -1036,6 +1109,27 @@ StylePacks.lowpoly = {
     const cardMesh = cards.length ? makeGrassCards(assets.grassCards, cards) : null; if (cardMesh) group.add(cardMesh);
     let trees = null;
     if (assets.tree && lists.broad.length) trees = buildTrees(assets.tree, lists.broad.map((b0) => { const v = 0.88 + rng() * 0.22; return { x: b0.x, y: b0.y + 0.05, z: b0.z, rot: b0.rot, s: 0.32 + (b0.s - 0.75) / 0.75 * 0.18, tint: [v, v * (0.97 + rng() * 0.06), v * 0.95] }; }), group);
+    // flowering plants in patches beside the trail (own random stream so nothing else moves)
+    let plants = null;
+    if (assets.plants) {
+      const prng = mulberry32(4242), PS = assets.plants.species, plist = [];
+      const pickSpecies = (biome) => { let tot = 0; for (const k in PS) tot += PS[k].biomes[biome] || 0; let r = prng() * tot; for (const k in PS) { r -= PS[k].biomes[biome] || 0; if (r <= 0 && PS[k].biomes[biome]) return k; } return null; };
+      const chance = { meadow: 0.75, shore: 0.45, forest: 0.38 };
+      for (let i = 0; i < tr.N; i += 2) {
+        const u = i / tr.N, biome = tr.sectionAt(u).biome; if (prng() > (chance[biome] || 0)) continue;
+        const j = (i + 1) % tr.N; let tx = tr.sx[j] - tr.sx[i], tz = tr.sz[j] - tr.sz[i]; const tl = Math.hypot(tx, tz) || 1; tx /= tl; tz /= tl;
+        const sp = pickSpecies(biome); if (!sp) continue;
+        const side = prng() < 0.5 ? -1 : 1, dist = 1.7 + Math.pow(prng(), 1.5) * 18, cx = tr.sx[i] - tz * side * dist, cz = tr.sz[i] + tx * side * dist;
+        const n = 4 + Math.floor(prng() * 9), rad = 0.5 + prng() * 1.3, S = PS[sp];
+        for (let k = 0; k < n; k++) {
+          const a = prng() * 6.283, r = Math.sqrt(prng()) * rad, x = cx + Math.cos(a) * r, z = cz + Math.sin(a) * r;
+          if (tooClose(x, z, 1.5)) continue;
+          const pv = () => { if (!S.weights) return Math.floor(prng() * S.geos.length); let r = prng(); for (let q = 0; q < S.weights.length; q++) { r -= S.weights[q]; if (r <= 0) return q; } return 0; };
+          plist.push({ sp, v: pv(), x, y: world.height(x, z) - 0.02, z, rot: prng() * 6.283, tx: (prng() - 0.5) * 0.12, tz: (prng() - 0.5) * 0.12, s: S.scale[0] + prng() * (S.scale[1] - S.scale[0]) });
+        }
+      }
+      plants = buildPlants(assets.plants, plist, group); plants.count = plist.length; plants.list = plist;
+    }
     let firs = null;
     if (assets.firs && lists.conifer.length) {
       const W = assets.firs.weights;
@@ -1055,17 +1149,17 @@ StylePacks.lowpoly = {
       }
       byV.forEach((list, i) => { const mm = makeInstanced(geos[i], bm, list); if (mm) { group.add(mm); boulderMeshes.push(mm); } });
     }
-    const stats = Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, v.length])); stats.grassCards = cards.length; stats.boulders = boulderMeshes.reduce((n, m) => n + m.count, 0); stats.jacarandas = trees ? lists.broad.length : 0; stats.firs = firs ? lists.conifer.length : 0;
-    const applyLook = (photo) => { terrain.material = photo && photoMat ? photoMat : flatMat; ribbon.visible = !(photo && photoMat && assets.trail); if (cardMesh) cardMesh.visible = photo; if (meshes.grass) meshes.grass.visible = !(photo && cardMesh); boulderMeshes.forEach(m => { m.visible = photo; }); if (meshes.rock) meshes.rock.visible = !(photo && boulderMeshes.length); if (trees) { trees.meshes.forEach(m => { m.visible = photo; }); if (meshes.broad) meshes.broad.visible = !photo; } if (firs) { firs.meshes.forEach(m => { m.visible = photo; }); if (meshes.conifer) meshes.conifer.visible = !photo; } if (bridgePhoto) { bridgePhoto.visible = photo; bridgeFlat.visible = !photo; } };
+    const stats = Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, v.length])); stats.grassCards = cards.length; stats.boulders = boulderMeshes.reduce((n, m) => n + m.count, 0); stats.jacarandas = trees ? lists.broad.length : 0; stats.firs = firs ? lists.conifer.length : 0; stats.plants = plants ? plants.count : 0;
+    const applyLook = (photo) => { terrain.material = photo && photoMat ? photoMat : flatMat; ribbon.visible = !(photo && photoMat && assets.trail); if (cardMesh) cardMesh.visible = photo; if (meshes.grass) meshes.grass.visible = !(photo && cardMesh); boulderMeshes.forEach(m => { m.visible = photo; }); if (meshes.rock) meshes.rock.visible = !(photo && boulderMeshes.length); if (trees) { trees.meshes.forEach(m => { m.visible = photo; }); if (meshes.broad) meshes.broad.visible = !photo; } if (firs) { firs.meshes.forEach(m => { m.visible = photo; }); if (meshes.conifer) meshes.conifer.visible = !photo; } if (bridgePhoto) { bridgePhoto.visible = photo; bridgeFlat.visible = !photo; } if (plants) { plants.meshes.forEach(m => { m.visible = photo; }); if (meshes.flower) meshes.flower.visible = !photo; } };
     applyLook(true);
 
     return {
-      group, stats, _trees: trees, _firs: firs, _firList: firs ? lists.conifer : null,
+      group, stats, _trees: trees, _firs: firs, _firList: firs ? lists.conifer : null, _plants: plants,
       _photo: true,
       get textured() { return this._photo; },
-      hasPhoto: !!(photoMat || cardMesh || boulderMeshes.length || trees || firs || bridgePhoto),
+      hasPhoto: !!(photoMat || cardMesh || boulderMeshes.length || trees || firs || bridgePhoto || plants),
       setTextured(on) { this._photo = on; applyLook(on); },
-      update(dt, t, cam) { waterNormals.offset.x = t * 0.004; waterNormals.offset.y = t * 0.0025; if (cam && this._photo) { if (trees) trees.update(cam, dt); if (firs) firs.update(cam, dt); } }
+      update(dt, t, cam) { waterNormals.offset.x = t * 0.004; waterNormals.offset.y = t * 0.0025; if (cam && this._photo) { if (trees) trees.update(cam, dt); if (firs) firs.update(cam, dt); if (plants) plants.update(cam); } }
     };
   }
 };
