@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lakeside Run</title>
+<title>VR Runner</title>
 <meta name="claude:search" content="A WebXR jogging game for Meta Quest: jog in place and run an on-rails trail around a lake through forest, meadow and lakeshore. Pick a time of day from dawn to night, with an option for the sun to move during the run. Deer, rabbits, birds, ducks, a heron, butterflies, an owl and fireflies appear by time of day, with 3D nature sounds. A wrist display shows distance, time, pace, cadence and effort. Similar to the Wii Fit free run.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -40,14 +40,14 @@ canvas{display:block}
 </style>
 <div id="intro">
   <div class="card">
-    <h1>Lakeside Run</h1>
-    <p>Jog in place and run a trail around a lake. The faster you move, the faster you go. Pick dawn, sunset, night or anything between.</p>
+    <h1>VR Runner</h1>
+    <p>Jog in place and run real-feeling trails. The faster you move, the faster you go. Pick dawn, sunset, night or anything between.</p>
     <div class="row">
       <button class="btn primary" id="vrBtn" disabled>Enter VR</button>
       <button class="btn" id="deskBtn" disabled>Try it on this computer</button>
     </div>
     <p id="status">Building the trail…</p>
-    <div class="keys"><b>On a computer:</b> hold <b>Space</b> to jog (add <b>Shift</b> to sprint), or tap <b>F</b> and <b>J</b> in rhythm to set your own pace. Drag to look around. <b>P</b> pauses, <b>M</b> mutes, <b>T</b> switches between photo and flat ground.</div>
+    <div class="keys"><b>On a computer:</b> hold <b>Space</b> to jog (add <b>Shift</b> to sprint), or tap <b>F</b> and <b>J</b> in rhythm to set your own pace. Drag to look around. <b>P</b> pauses, <b>M</b> mutes, <b>H</b> hides the HUD, <b>T</b> switches between photo and flat ground.</div>
   </div>
 </div>
 <div id="deskhelp">Space jog · Shift+Space sprint · tap F / J for your own pace · drag to look · P pause · M mute · H HUD · T textures</div>
@@ -564,6 +564,20 @@ function foliageMat(map, key, swayFrom, rough) {
   m.customProgramCacheKey = () => key;
   return m;
 }
+// Screen-door fade for near trees: each pixel is kept or dropped against a fixed noise pattern, so the
+// 3D tree and its flat stand-in can swap over half a second with no sorting or transparency cost.
+const DITHER_GLSL = 'float ditherIGN( vec2 p ) { return fract( 52.9829189 * fract( dot( p, vec2( 0.06711056, 0.00583715 ) ) ) ); }\n';
+function addNearFade(m) {
+  if (m.userData.nearFade) return; m.userData.nearFade = true;
+  const prev = m.onBeforeCompile, prevKey = m.customProgramCacheKey;
+  m.onBeforeCompile = (sh, r) => {
+    if (prev) prev(sh, r);
+    sh.vertexShader = 'attribute float aFade;\nvarying float vFade;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n  vFade = aFade;');
+    sh.fragmentShader = 'varying float vFade;\n' + DITHER_GLSL + sh.fragmentShader.replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\n  if ( ditherIGN( gl_FragCoord.xy ) >= vFade ) discard;');
+  };
+  m.customProgramCacheKey = () => (prevKey ? prevKey.call(m) : '') + '_nearFade';
+  m.needsUpdate = true;
+}
 // One tree species: every tree is a camera-facing impostor (frame picked by view angle, row by variant),
 // and the nearest few swap to real geometry. list items: {x, y, z, rot, s, tint:[r,g,b], v: variant}
 function buildTrees(T, list, group) {
@@ -578,21 +592,22 @@ function buildTrees(T, list, group) {
   const im = new THREE.MeshStandardMaterial({ map: T.impAlbedo, roughness: 0.9, metalness: 0, alphaTest: 0.45, alphaToCoverage: true, side: THREE.DoubleSide });
   im.onBeforeCompile = (sh) => {
     sh.uniforms.uNormalSheet = { value: T.impNormal }; sh.uniforms.uTime = swayUniforms.uTime;
-    sh.vertexShader = 'attribute vec3 aPos;\nattribute vec3 aYS;\nattribute vec3 aTint;\nattribute float aNear;\nuniform float uTime;\nvarying vec2 vC0;\nvarying vec2 vC1;\nvarying float vBlend;\nvarying vec2 vLocal;\nvarying float vYaw;\nvarying vec3 vTint;\n' + sh.vertexShader
+    sh.vertexShader = 'attribute vec3 aPos;\nattribute vec3 aYS;\nattribute vec3 aTint;\nattribute float aNear;\nuniform float uTime;\nvarying float vNearF;\nvarying vec2 vC0;\nvarying vec2 vC1;\nvarying float vBlend;\nvarying vec2 vLocal;\nvarying float vYaw;\nvarying vec3 vTint;\n' + sh.vertexShader
       .replace('#include <begin_vertex>', `
   float sc = aYS.y; float yaw = aYS.x; float base = aYS.z * ${V}.0;
   vec2 toC = cameraPosition.xz - aPos.xz; vec2 d = toC / max( length( toC ), 1e-3 );
   float f = mod( ( atan( d.x, d.y ) - yaw ) / 6.2831853 * ${V}.0, ${V}.0 ); if ( f < 0.0 ) f += ${V}.0;
   float f0 = floor( f ); vBlend = f - f0; float i0 = base + f0, i1 = base + mod( f0 + 1.0, ${V}.0 );
   vC0 = vec2( mod( i0, ${S.cols}.0 ), floor( i0 / ${S.cols}.0 ) ); vC1 = vec2( mod( i1, ${S.cols}.0 ), floor( i1 / ${S.cols}.0 ) );
-  vLocal = uv; vYaw = yaw; vTint = aTint;
+  vLocal = uv; vYaw = yaw; vTint = aTint; vNearF = aNear;
   vec3 right = vec3( d.y, 0.0, -d.x );
   float W = ${(S.R0 * 2).toFixed(2)} * sc, Hh = ${S.H.toFixed(2)} * sc;
   float sway = sin( uTime * 0.9 + aPos.x * 0.13 ) * 0.01 * Hh * uv.y * uv.y;
   vec3 transformed = aPos + right * ( ( uv.x - 0.5 ) * W + sway ) + vec3( 0.0, ( ${S.y0.toFixed(2)} + uv.y * ${S.H.toFixed(2)} ) * sc, 0.0 );
-  if ( aNear > 0.5 ) transformed = aPos;`);
-    sh.fragmentShader = 'uniform sampler2D uNormalSheet;\nvarying vec2 vC0;\nvarying vec2 vC1;\nvarying float vBlend;\nvarying vec2 vLocal;\nvarying float vYaw;\nvarying vec3 vTint;\n' + sh.fragmentShader
+  if ( aNear > 0.999 ) transformed = aPos;`);
+    sh.fragmentShader = 'uniform sampler2D uNormalSheet;\nvarying float vNearF;\n' + DITHER_GLSL + 'varying vec2 vC0;\nvarying vec2 vC1;\nvarying float vBlend;\nvarying vec2 vLocal;\nvarying float vYaw;\nvarying vec3 vTint;\n' + sh.fragmentShader
       .replace('#include <map_fragment>', `
+  if ( vNearF > 0.0 && ditherIGN( gl_FragCoord.xy ) < vNearF ) discard;
   vec2 uvA = vec2( ( vC0.x + vLocal.x ) / ${S.cols}.0, 1.0 - ( vC0.y + 1.0 - vLocal.y ) / ${S.rows}.0 );
   vec2 uvB = vec2( ( vC1.x + vLocal.x ) / ${S.cols}.0, 1.0 - ( vC1.y + 1.0 - vLocal.y ) / ${S.rows}.0 );
   vec4 imp = mix( texture2D( map, uvA ), texture2D( map, uvB ), vBlend );
@@ -604,26 +619,38 @@ function buildTrees(T, list, group) {
   };
   im.customProgramCacheKey = () => 'treeImpostor_' + T.key;
   const impMesh = new THREE.Mesh(ig, im); impMesh.frustumCulled = false; group.add(impMesh);
-  // near trees: real geometry for the closest few, one set of instanced meshes per variant
-  const NEAR = T.nearCount, R2 = T.nearR * T.nearR, nearSets = T.near.map((parts) => parts.map(([g, m]) => {
-    const mesh = new THREE.InstancedMesh(g, m, NEAR); mesh.count = 0; mesh.frustumCulled = false; mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); group.add(mesh); return mesh;
+  // near trees: real geometry for the closest few, one set of instanced meshes per variant.
+  // A tree joining or leaving the nearest few cross-fades over FADE_T seconds instead of popping.
+  const NEAR = T.nearCount, CAP = NEAR + 4, R2 = T.nearR * T.nearR, FADE_T = 0.7;
+  const nearSets = T.near.map((parts) => parts.map(([g, m]) => {
+    addNearFade(m); if (!g.getAttribute('aFade')) g.setAttribute('aFade', new THREE.InstancedBufferAttribute(new Float32Array(CAP), 1).setUsage(THREE.DynamicDrawUsage));
+    const mesh = new THREE.InstancedMesh(g, m, CAP); mesh.count = 0; mesh.frustumCulled = false; mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); group.add(mesh); return mesh;
   }));
-  const dummy = new THREE.Object3D(), col = new THREE.Color(); let current = '';
+  const dummy = new THREE.Object3D(), col = new THREE.Color(), fades = new Map();
   return {
     meshes: [impMesh, ...nearSets.flat()],
-    update(cam) {
+    update(cam, dt) {
       const cand = [];
       for (let i = 0; i < n; i++) { const dx = aPos[i * 3] - cam.x, dz = aPos[i * 3 + 2] - cam.z, d2 = dx * dx + dz * dz; if (d2 < R2) cand.push([d2, i]); }
-      cand.sort((a, b) => a[0] - b[0]); const pick = cand.slice(0, NEAR).map((c) => c[1]).sort((a, b) => a - b), key = pick.join(',');
-      if (key === current) return; current = key;
-      aNear.fill(0); pick.forEach((i) => { aNear[i] = 1; }); nearAttr.needsUpdate = true;
+      cand.sort((a, b) => a[0] - b[0]); const want = new Set(cand.slice(0, NEAR).map((c) => c[1]));
+      const step = Math.min(dt, 0.1) / FADE_T; let changed = false;
+      for (const i of want) if (!fades.has(i)) fades.set(i, 0);
+      for (const [i, f] of fades) {
+        const nf = want.has(i) ? Math.min(1, f + step) : Math.max(0, f - step);
+        if (nf !== f || aNear[i] !== nf) { aNear[i] = nf; changed = true; }
+        if (nf <= 0 && !want.has(i)) fades.delete(i); else fades.set(i, nf);
+      }
+      if (fades.size > CAP) { // out of slots: finish the oldest fade-outs at once
+        [...fades].filter(([i]) => !want.has(i)).sort((a, b) => a[1] - b[1]).slice(0, fades.size - CAP).forEach(([i]) => { fades.delete(i); aNear[i] = 0; changed = true; });
+      }
+      if (changed) nearAttr.needsUpdate = true;
       const counts = nearSets.map(() => 0);
-      for (const i of pick) {
+      for (const [i, f] of fades) {
         const t = list[i], v = t.v || 0, k = counts[v]++;
         dummy.position.set(t.x, t.y, t.z); dummy.rotation.set(0, t.rot, 0); dummy.scale.setScalar(t.s); dummy.updateMatrix(); col.setRGB(t.tint[0], t.tint[1], t.tint[2]);
-        for (const m of nearSets[v]) { m.setMatrixAt(k, dummy.matrix); m.setColorAt(k, col); }
+        for (const m of nearSets[v]) { m.setMatrixAt(k, dummy.matrix); m.setColorAt(k, col); m.geometry.getAttribute('aFade').array[k] = f; }
       }
-      nearSets.forEach((set, v) => { for (const m of set) { m.count = counts[v]; m.instanceMatrix.needsUpdate = true; if (m.instanceColor) m.instanceColor.needsUpdate = true; } });
+      nearSets.forEach((set, v) => { for (const m of set) { m.count = counts[v]; m.instanceMatrix.needsUpdate = true; if (m.instanceColor) m.instanceColor.needsUpdate = true; m.geometry.getAttribute('aFade').needsUpdate = true; } });
     }
   };
 }
@@ -1015,7 +1042,7 @@ StylePacks.lowpoly = {
       get textured() { return this._photo; },
       hasPhoto: !!(photoMat || cardMesh || boulderMeshes.length || trees || firs),
       setTextured(on) { this._photo = on; applyLook(on); },
-      update(dt, t, cam) { waterNormals.offset.x = t * 0.004; waterNormals.offset.y = t * 0.0025; if (cam && this._photo) { if (trees) trees.update(cam); if (firs) firs.update(cam); } }
+      update(dt, t, cam) { waterNormals.offset.x = t * 0.004; waterNormals.offset.y = t * 0.0025; if (cam && this._photo) { if (trees) trees.update(cam, dt); if (firs) firs.update(cam, dt); } }
     };
   }
 };
@@ -1760,7 +1787,7 @@ class Game {
 
   drawSetup(c, p) {
     const W = 1280; panelBg(c, W, 900);
-    txt(c, 'NEW RUN', 64, 84, { size: 22, weight: 600, color: UI.amber, track: 3 });
+    txt(c, 'VR RUNNER · NEW RUN', 64, 84, { size: 22, weight: 600, color: UI.amber, track: 3 });
     txt(c, 'Where are we running today?', 64, 144, { size: 54, weight: 600, head: true });
     const rw = 280; const hovR = p.addButton('recal', W - 64 - rw, 100, rw, 60, () => this.startCalibration());
     txt(c, 'Recalibrate stride', W - 64, 140, { size: 24, weight: 600, color: hovR ? '#FFD49E' : UI.amber, align: 'right' });
